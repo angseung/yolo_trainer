@@ -543,9 +543,14 @@ def run_validation(model_path, data_yaml_path, conf_thresh, iou_thresh):
     from ultralytics import YOLO
 
     if not model_path or not Path(model_path).exists():
-        return "❌ 모델 경로가 올바르지 않습니다."
+        yield "❌ 모델 경로가 올바르지 않습니다.", gr.update(interactive=True)
+        return
     if not data_yaml_path or not Path(data_yaml_path).exists():
-        return "❌ 데이터 YAML 경로가 올바르지 않습니다."
+        yield "❌ 데이터 YAML 경로가 올바르지 않습니다.", gr.update(interactive=True)
+        return
+
+    # Disable button immediately while validation is running
+    yield "⏳ 검증 중...", gr.update(interactive=False)
 
     print(f"[VAL] 모델 로딩: {model_path}")
     model = YOLO(model_path)
@@ -556,7 +561,8 @@ def run_validation(model_path, data_yaml_path, conf_thresh, iou_thresh):
     try:
         _ensure_val_txt(data_cfg)
     except FileNotFoundError as e:
-        return f"❌ {e}"
+        yield f"❌ {e}", gr.update(interactive=True)
+        return
 
     print(
         f"[VAL] 검증 시작  |  data={data_yaml_path}  conf={conf_thresh}  iou={iou_thresh}"
@@ -616,7 +622,7 @@ def run_validation(model_path, data_yaml_path, conf_thresh, iou_thresh):
         # Graceful fallback if the Ultralytics version exposes different attributes
         per_class = f"\n> ⚠️ Per-class 데이터를 가져올 수 없습니다: {e}\n"
 
-    return summary + per_class
+    yield summary + per_class, gr.update(interactive=True)
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -672,7 +678,7 @@ def run_test_inference(
 ):
     from ultralytics import YOLO
 
-    _FAIL = ("", [], 0, None, gr.update(visible=False), "")
+    _FAIL = ("", [], 0, None, gr.update(visible=False), "", gr.update(interactive=True))
 
     if not model_path or not Path(model_path).exists():
         yield ("❌ 모델 경로가 올바르지 않습니다.",) + _FAIL[1:]
@@ -727,15 +733,17 @@ def run_test_inference(
     processed = []
 
     for i, fp in enumerate(img_files):
-        # Update status text so the user can track progress without
-        # touching the image output component
+        # Update status only — do not touch img_section visibility during
+        # inference so that the final visible=True is always treated as a
+        # state change by Gradio, even on the first run.
         yield (
             f"⏳ 이미지 처리 중: {i + 1} / {total}",
             [],
             0,
             None,
-            gr.update(visible=False),
+            gr.update(),
             "",
+            gr.update(interactive=False),
         )
         print(f"[TEST] ({i + 1}/{total}) {fp.name}", end="\r", flush=True)
         results = model(str(fp), conf=conf_thresh, verbose=False)
@@ -762,6 +770,7 @@ def run_test_inference(
         processed[0],
         gr.update(visible=True),
         f"1 / {len(processed)}",
+        gr.update(interactive=True),
     )
 
 
@@ -1129,7 +1138,7 @@ def build_ui() -> gr.Blocks:
                         )
                         val_data_yaml, _ = _path_row(
                             label="데이터 YAML 경로",
-                            placeholder="/data/coco/coco.yaml",
+                            placeholder="./data/coco.yaml",
                             btn_fn=lambda _: browse_file(
                                 _YAML_TYPES, "데이터 YAML 선택"
                             ),
@@ -1157,7 +1166,7 @@ def build_ui() -> gr.Blocks:
                         conf_thresh_val,
                         iou_thresh_val,
                     ],
-                    outputs=metrics_output,
+                    outputs=[metrics_output, val_btn],
                 )
 
             # ── Tab 4: 테스트 ─────────────────────────────────────
@@ -1222,7 +1231,7 @@ def build_ui() -> gr.Blocks:
                         test_conf,
                         test_iou,
                         test_input_path,
-                        test_save_dir,  # user-specified save directory
+                        test_save_dir,
                     ],
                     outputs=[
                         test_status,
@@ -1231,6 +1240,7 @@ def build_ui() -> gr.Blocks:
                         result_img,
                         img_section,
                         counter_lbl,
+                        test_run_btn,  # disable during inference
                     ],
                 )
                 prev_btn.click(
