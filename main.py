@@ -247,8 +247,8 @@ def browse_file_or_folder(current: str = "") -> str:
         choice["v"] = "folder"
         win.destroy()
 
-    tk.Button(frm, text="📄 파일 선택", width=14, command=_f).pack(side="left", padx=8)
-    tk.Button(frm, text="📁 폴더 선택", width=14, command=_d).pack(side="left", padx=8)
+    tk.Button(frm, text="파일 선택", width=14, command=_f).pack(side="left", padx=8)
+    tk.Button(frm, text="폴더 선택", width=14, command=_d).pack(side="left", padx=8)
     root.wait_window(win)
 
     if choice["v"] == "file":
@@ -811,7 +811,7 @@ def _path_row(
 # ─────────────────────────────────────────────────────────────────
 def build_ui() -> gr.Blocks:
     with gr.Blocks(title="YOLO Trainer", js=_JS_AUTOSCROLL, css=_CSS) as demo:
-        gr.Markdown("# 🔍 YOLO 학습 & 검증 & 테스트 UI\nUltralytics YOLO × COCO2017")
+        gr.Markdown("# 🔍 YOLO 학습 & 검증 & 테스트 UI")
 
         with gr.Tabs():
 
