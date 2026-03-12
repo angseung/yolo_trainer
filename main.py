@@ -5,7 +5,6 @@ YOLO 학습 & 검증 & 테스트 UI  —  Gradio + Ultralytics (COCO2017)
     pip install gradio ultralytics opencv-python-headless pyyaml
 """
 
-import json
 import os
 import queue
 import subprocess
@@ -20,7 +19,6 @@ from typing import Generator, Optional
 
 import cv2
 import gradio as gr
-import numpy as np
 import yaml
 
 
@@ -61,7 +59,13 @@ with open(sys.argv[1], encoding="utf-8") as f:
     cfg = yaml.safe_load(f)
 
 model = YOLO(cfg.pop("model"))
-model.train(**cfg)
+try:
+    model.train(**cfg)
+except AssertionError as e:
+    # Raised by Ultralytics when resume=True but the checkpoint has already
+    # finished training (start_epoch >= epochs).
+    print(f"\\n❌ Resume 오류: {e}", flush=True)
+    sys.exit(1)
 print("__TRAINING_DONE__")
 """
 
@@ -76,29 +80,71 @@ _CSS = """
     padding-bottom: 8px !important;
     box-sizing: border-box !important;
 }
-/* Let the container size itself around the textarea + label naturally,
-   but prevent it from ever growing beyond a fixed limit */
 #log_output {
     max-height: 600px !important;
     overflow: visible !important;
+}
+
+/* Dim training settings when resume is active.
+   Sliders stay in the DOM at all times so their track widths are
+   computed correctly; we only reduce opacity and block interaction. */
+#train_settings_wrap.dimmed,
+#aug_accordion_wrap.dimmed {
+    opacity: 0.35;
+    pointer-events: none;
+    user-select: none;
+}
+
+/* Always keep a fixed gap between the Use Pretrained checkbox and the
+   model selector below it, regardless of which selector is visible */
+.use-pretrained-cb {
+    margin-bottom: 12px !important;
+}
+.path-row {
+    gap: 0 !important;
+}
+.path-row > * + * {
+    margin-left: 0 !important;
+}
+.path-row button {
+    border-top-left-radius: 0 !important;
+    border-bottom-left-radius: 0 !important;
+    border-left: none !important;
+    min-width: 42px !important;
+    padding-left: 10px !important;
+    padding-right: 10px !important;
+}
+.path-row .gr-textbox, .path-row > div:first-child {
+    border-top-right-radius: 0 !important;
+    border-bottom-right-radius: 0 !important;
 }
 """
 
 _JS_AUTOSCROLL = """
 () => {
     // Poll every 300ms and force-scroll the log textarea to the bottom.
-    // MutationObserver is unreliable here because Gradio sets textarea.value
-    // directly (not via DOM child mutations), so we use setInterval instead.
     let lastScrollHeight = 0;
     setInterval(() => {
         const textarea = document.querySelector('#log_output textarea');
         if (!textarea) return;
-        // Only scroll when new content has actually arrived
         if (textarea.scrollHeight !== lastScrollHeight) {
             lastScrollHeight = textarea.scrollHeight;
             textarea.scrollTop = textarea.scrollHeight;
         }
     }, 300);
+}
+"""
+
+# Called directly by Gradio's JS event — receives the checkbox value as argument.
+# Toggles the 'dimmed' CSS class on training settings so sliders stay in the
+# DOM at all times (removing them causes zero-width track rendering bugs).
+_JS_TOGGLE_RESUME = """
+(is_resume) => {
+    ['train_settings_wrap', 'aug_accordion_wrap'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.classList.toggle('dimmed', is_resume);
+    });
+    return is_resume;
 }
 """
 
@@ -247,6 +293,7 @@ def build_config(
     val_during_train,
     resume,
     amp,
+    rect,
     hsv_h,
     hsv_s,
     hsv_v,
@@ -283,6 +330,7 @@ def build_config(
         "val": bool(val_during_train),
         "resume": bool(resume),
         "amp": bool(amp),
+        "rect": bool(rect),
         "hsv_h": round(float(hsv_h), 4),
         "hsv_s": round(float(hsv_s), 4),
         "hsv_v": round(float(hsv_v), 4),
@@ -301,6 +349,8 @@ def build_config(
     }
     if auto_augment and auto_augment != "none":
         cfg["auto_augment"] = auto_augment
+    else:
+        cfg["auto_augment"] = False
     return cfg
 
 
@@ -338,21 +388,42 @@ def _reader_thread(proc: subprocess.Popen) -> None:
             buf += ch
     if buf:  # flush remaining buffer without trailing newline
         _log_q.put(("append", buf))
-    proc.wait()
-    _log_q.put(("done", ""))
+    returncode = proc.wait()
+    # Pass the exit code so start_training can distinguish success from failure
+    _log_q.put(("done", returncode))
 
 
 def start_training(*args) -> Generator:
     global _proc
 
     cfg = build_config(*args)
-    cfg_path = Path("_train_config.yaml")
-    script_path = Path("_train_runner.py")
-    cfg_path.write_text(
-        yaml.dump(cfg, default_flow_style=False, allow_unicode=True, sort_keys=False),
+
+    # Write config and runner script to temp files.
+    # delete=False is required because the subprocess must be able to open
+    # them after this process has already closed its own file handles.
+    cfg_fd = tempfile.NamedTemporaryFile(
+        mode="w",
+        suffix=".yaml",
+        prefix="yolo_train_cfg_",
+        delete=False,
         encoding="utf-8",
     )
-    script_path.write_text(_TRAIN_SCRIPT, encoding="utf-8")
+    cfg_fd.write(
+        yaml.dump(cfg, default_flow_style=False, allow_unicode=True, sort_keys=False)
+    )
+    cfg_fd.close()
+    cfg_path = Path(cfg_fd.name)
+
+    script_fd = tempfile.NamedTemporaryFile(
+        mode="w",
+        suffix=".py",
+        prefix="yolo_train_runner_",
+        delete=False,
+        encoding="utf-8",
+    )
+    script_fd.write(_TRAIN_SCRIPT)
+    script_fd.close()
+    script_path = Path(script_fd.name)
 
     # Ensure val2017.txt exists before launching training subprocess
     data_yaml_path = cfg.get("data", "")
@@ -398,8 +469,18 @@ def start_training(*args) -> Generator:
             continue
 
         if cmd == "done":
-            log_acc += "\n🎉 학습 완료!\n"
+            returncode = payload
+            if returncode == 0:
+                log_acc += "\n🎉 학습 완료!\n"
+            else:
+                log_acc += f"\n❌ 학습 프로세스가 비정상 종료되었습니다. (exit code: {returncode})\n"
             yield log_acc, gr.update(interactive=True), gr.update(interactive=False)
+            # Clean up temp files after the subprocess has finished
+            for tmp in (cfg_path, script_path):
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
             break
         elif cmd == "replace":
             # Overwrite last line (tqdm-style \r update)
@@ -430,11 +511,11 @@ def _ensure_val_txt(data_cfg: dict) -> None:
     val_field = data_cfg.get("val", "val2017.txt")
     val_txt = dataset_root / val_field
 
-    # txt 파일이 이미 있으면 스킵
+    # Skip if the txt file already exists
     if val_txt.exists():
         return
 
-    # images/val2017 디렉토리에서 이미지 경로 수집
+    # Collect image paths from images/val2017 directory
     val_img_dir = dataset_root / "images" / "val2017"
     if not val_img_dir.is_dir():
         raise FileNotFoundError(
@@ -458,7 +539,7 @@ def _ensure_val_txt(data_cfg: dict) -> None:
 # ─────────────────────────────────────────────────────────────────
 # 검증 실행
 # ─────────────────────────────────────────────────────────────────
-def run_validation(model_path, data_yaml_path, iou_thresh, conf_thresh):
+def run_validation(model_path, data_yaml_path, conf_thresh, iou_thresh):
     from ultralytics import YOLO
 
     if not model_path or not Path(model_path).exists():
@@ -539,6 +620,47 @@ def run_validation(model_path, data_yaml_path, iou_thresh, conf_thresh):
 
 
 # ─────────────────────────────────────────────────────────────────
+# 테스트 추론 헬퍼
+# ─────────────────────────────────────────────────────────────────
+def _next_output_dir(base_dir: Path) -> Path:
+    """
+    Return the next available subdirectory under base_dir, following
+    YOLO's naming convention:
+        <base_dir>/predict
+        <base_dir>/predict2
+        <base_dir>/predict3  ...
+
+    The stem used for enumeration is the last component of base_dir
+    (e.g. 'predict' for 'runs/detect/predict').
+    If base_dir itself does not yet exist, 'predict' (no suffix) is used.
+    """
+    stem = base_dir.name  # e.g. 'detect' or 'predict'
+
+    # Collect existing numeric suffixes among sibling directories
+    parent = base_dir.parent
+    existing: set[int] = set()
+    if parent.exists():
+        for entry in parent.iterdir():
+            if not entry.is_dir():
+                continue
+            n = entry.name
+            if n == stem:
+                existing.add(1)
+            elif n.startswith(stem):
+                suffix = n[len(stem) :]
+                if suffix.isdigit():
+                    existing.add(int(suffix))
+
+    # Find the lowest unused index (YOLO skips 1 → no suffix, then 2, 3, ...)
+    idx = 1
+    while idx in existing:
+        idx += 1
+
+    sub_name = stem if idx == 1 else f"{stem}{idx}"
+    return parent / sub_name
+
+
+# ─────────────────────────────────────────────────────────────────
 # 테스트 추론
 # ─────────────────────────────────────────────────────────────────
 def run_test_inference(
@@ -546,64 +668,95 @@ def run_test_inference(
     conf_thresh,
     iou_thresh,
     input_path,
-    progress=gr.Progress(),
+    save_dir,
 ):
     from ultralytics import YOLO
 
     _FAIL = ("", [], 0, None, gr.update(visible=False), "")
 
     if not model_path or not Path(model_path).exists():
-        return ("❌ 모델 경로가 올바르지 않습니다.",) + _FAIL[1:]
+        yield ("❌ 모델 경로가 올바르지 않습니다.",) + _FAIL[1:]
+        return
     p = Path(input_path.strip()) if input_path else Path("")
     if not p.exists():
-        return ("❌ 입력 경로가 올바르지 않습니다.",) + _FAIL[1:]
+        yield ("❌ 입력 경로가 올바르지 않습니다.",) + _FAIL[1:]
+        return
+
+    # Resolve base save directory; fall back to default if blank
+    base_dir = (
+        Path(save_dir.strip()) if save_dir and save_dir.strip() else Path("runs/test")
+    )
+
+    # Determine next available subdirectory name, mimicking YOLO's naming:
+    #   predict, predict2, predict3, ...  (no suffix for the first one)
+    resolved_save_dir = _next_output_dir(base_dir)
+    try:
+        resolved_save_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        yield (f"❌ 저장 경로를 생성할 수 없습니다: {e}",) + _FAIL[1:]
+        return
 
     print(f"[TEST] 모델 로딩: {model_path}")
     model = YOLO(model_path)
     model.overrides["iou"] = iou_thresh
 
-    # ── 입력 타입 분류 ────────────────────────
+    # ── Classify input type ───────────────────────────────────────
     img_files = []
 
     if p.is_dir():
         img_files = sorted(f for f in p.iterdir() if f.suffix.lower() in _IMG_EXTS)
         if not img_files:
-            return (
+            yield (
                 f"❌ 폴더 안에서 지원되는 이미지 파일을 찾을 수 없습니다.\n"
                 f"경로: {p}\n"
                 f"지원 형식: {', '.join(sorted(_IMG_EXTS))}",
             ) + _FAIL[1:]
+            return
     elif p.suffix.lower() in _IMG_EXTS:
         img_files = [p]
     else:
-        return (
+        yield (
             f"❌ 지원하지 않는 파일 형식입니다: {p.suffix}\n"
             f"지원 이미지 형식: {', '.join(sorted(_IMG_EXTS))}",
         ) + _FAIL[1:]
+        return
 
-    # ── 이미지 처리 ───────────────────────────
+    # ── Run inference — yield progress via status text ────────────
     total = len(img_files)
-    save_dir = Path(tempfile.mkdtemp(prefix="yolo_test_"))
-    print(f"[TEST] 추론 시작  |  이미지 {total}장  |  저장 경로: {save_dir}")
+    print(f"[TEST] 추론 시작  |  이미지 {total}장  |  저장 경로: {resolved_save_dir}")
     processed = []
 
     for i, fp in enumerate(img_files):
-        progress((i + 1) / total, desc=f"이미지 처리 중: {i + 1} / {total}")
+        # Update status text so the user can track progress without
+        # touching the image output component
+        yield (
+            f"⏳ 이미지 처리 중: {i + 1} / {total}",
+            [],
+            0,
+            None,
+            gr.update(visible=False),
+            "",
+        )
         print(f"[TEST] ({i + 1}/{total}) {fp.name}", end="\r", flush=True)
         results = model(str(fp), conf=conf_thresh, verbose=False)
         for result in results:
-            out_path = save_dir / fp.name
+            out_path = resolved_save_dir / fp.name
             result.save(filename=str(out_path))  # YOLO saves annotated image
             img_bgr = cv2.imread(str(out_path))  # reload the saved result
             if img_bgr is not None:
                 processed.append(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB))
 
-    print(f"\n[TEST] 완료  |  {len(processed)}장 처리됨  |  저장 경로: {save_dir}")
+    print(
+        f"\n[TEST] 완료  |  {len(processed)}장 처리됨  |  저장 경로: {resolved_save_dir}"
+    )
 
     if not processed:
-        return ("❌ 처리 가능한 이미지가 없습니다.",) + _FAIL[1:]
-    return (
-        f"✅ 이미지 {len(processed)}장 처리 완료  |  저장 경로: {save_dir}",
+        yield ("❌ 처리 가능한 이미지가 없습니다.",) + _FAIL[1:]
+        return
+
+    # Yield final result with the first image displayed immediately
+    yield (
+        f"✅ 이미지 {len(processed)}장 처리 완료  |  저장 경로: {resolved_save_dir}",
         processed,
         0,
         processed[0],
@@ -630,7 +783,7 @@ def _path_row(
     btn_fn=None,
 ):
     """텍스트박스 + 탐색기 버튼 한 Row 반환 → (textbox, button)"""
-    with gr.Row():
+    with gr.Row(elem_classes="path-row"):
         tb = gr.Textbox(
             value=value,
             label=label,
@@ -638,7 +791,7 @@ def _path_row(
             scale=8,
             min_width=200,
         )
-        btn = gr.Button(btn_label, scale=1, min_width=52)
+        btn = gr.Button(btn_label, scale=1, min_width=42)
     if btn_fn:
         btn.click(fn=btn_fn, inputs=tb, outputs=tb)
     return tb, btn
@@ -655,15 +808,74 @@ def build_ui() -> gr.Blocks:
 
             # ── Tab 1: 학습 설정 ──────────────────────────────────
             with gr.Tab("🔧 학습 설정"):
-                with gr.Row():
+                # Resume checkbox sits above all other settings so its
+                # change event can control visibility of everything below
+                resume = gr.Checkbox(value=False, label="Resume")
+
+                # Shown only when resume=True
+                with gr.Group(visible=False) as resume_group:
+                    gr.Markdown("### Resume 설정")
+                    with gr.Row(elem_classes="path-row"):
+                        resume_model_path = gr.Textbox(
+                            label="체크포인트 경로 (.pt)",
+                            placeholder="runs/detect/coco_exp/weights/last.pt",
+                            scale=8,
+                            min_width=200,
+                        )
+                        resume_model_btn = gr.Button("📂", scale=1, min_width=42)
+                    resume_model_btn.click(
+                        fn=lambda _: browse_file(_PT_TYPES, "체크포인트 파일 선택"),
+                        inputs=resume_model_path,
+                        outputs=resume_model_path,
+                    )
+
+                # Hidden when resume=True; use Row+Accordion separately so that
+                # slider re-mount works correctly after visibility toggle
+                with gr.Row(elem_id="train_settings_wrap") as train_settings_row:
                     with gr.Column(scale=1):
                         gr.Markdown("### 모델 / 데이터 / 환경")
+                        use_pretrained = gr.Checkbox(
+                            value=True,
+                            label="Use Pretrained",
+                            info="체크 해제 시 model.yaml로 scratch 학습",
+                        )
                         model_sel = gr.Dropdown(
-                            YOLO_MODELS, value="yolov8n.pt", label="YOLO 모델"
+                            YOLO_MODELS,
+                            value="yolov8n.pt",
+                            label="YOLO 모델",
+                            visible=True,
+                        )
+                        with gr.Row(
+                            visible=False, elem_classes="path-row"
+                        ) as model_yaml_row:
+                            model_yaml_path = gr.Textbox(
+                                label="모델 YAML 경로",
+                                placeholder="models/yolov8n.yaml",
+                                scale=8,
+                                min_width=200,
+                            )
+                            model_yaml_btn = gr.Button("📂", scale=1, min_width=42)
+                        model_yaml_btn.click(
+                            fn=lambda _: browse_file(_YAML_TYPES, "모델 YAML 선택"),
+                            inputs=model_yaml_path,
+                            outputs=model_yaml_path,
+                        )
+
+                        def _toggle_pretrained(use_pt):
+                            """Switch between pretrained dropdown and model yaml input."""
+                            return (
+                                gr.update(visible=use_pt),  # model_sel
+                                gr.update(visible=not use_pt),  # model_yaml_row
+                            )
+
+                        use_pretrained.change(
+                            fn=_toggle_pretrained,
+                            inputs=use_pretrained,
+                            outputs=[model_sel, model_yaml_row],
                         )
                         data_yaml, _ = _path_row(
                             label="데이터 YAML 경로",
-                            value="./data/coco.yaml",
+                            value="coco128.yaml",
                             btn_fn=lambda _: browse_file(
                                 _YAML_TYPES, "데이터 YAML 선택"
                             ),
@@ -679,10 +891,14 @@ def build_ui() -> gr.Blocks:
                         )
                         workers = gr.Slider(0, 16, value=8, step=1, label="Workers")
                         with gr.Row():
-                            resume = gr.Checkbox(value=False, label="Resume")
                             amp = gr.Checkbox(value=True, label="AMP")
                             val_during_train = gr.Checkbox(
                                 value=True, label="Val during train"
+                            )
+                            rect = gr.Checkbox(
+                                value=False,
+                                label="Rect",
+                                info="배치 내 이미지를 비슷한 종횡비끼리 묶어 최소 패딩으로 학습",
                             )
 
                     with gr.Column(scale=1):
@@ -717,7 +933,9 @@ def build_ui() -> gr.Blocks:
                             label="Checkpoint 저장 주기 (-1 = 마지막만)",
                         )
 
-                with gr.Accordion("🎨 Augmentation 설정", open=False):
+                with gr.Accordion(
+                    "🎨 Augmentation 설정", open=False, elem_id="aug_accordion_wrap"
+                ) as aug_accordion:
                     gr.Markdown(
                         "Ultralytics 기본값 기준. "
                         "[공식 문서](https://docs.ultralytics.com/usage/cfg/#augmentation-settings)"
@@ -782,8 +1000,26 @@ def build_ui() -> gr.Blocks:
                                 0.1, 1.0, value=1.0, step=0.05, label="crop_fraction"
                             )
 
-                all_inputs = [
+                def _toggle_resume(is_resume):
+                    """Show checkpoint input when resuming.
+                    Training settings stay in the DOM (sliders must not be
+                    removed or their track widths break); dimming is handled
+                    by JS toggling the 'dimmed' CSS class via elem_id."""
+                    return gr.update(visible=is_resume)  # resume_group only
+
+                resume.change(
+                    fn=_toggle_resume,
+                    inputs=resume,
+                    outputs=[resume_group],
+                    js=_JS_TOGGLE_RESUME,
+                )
+
+                all_inputs_raw = [
+                    resume,
+                    use_pretrained,
                     model_sel,
+                    model_yaml_path,
+                    resume_model_path,
                     data_yaml,
                     epochs,
                     batch,
@@ -801,6 +1037,7 @@ def build_ui() -> gr.Blocks:
                     val_during_train,
                     resume,
                     amp,
+                    rect,
                     hsv_h,
                     hsv_s,
                     hsv_v,
@@ -829,8 +1066,39 @@ def build_ui() -> gr.Blocks:
                 yaml_preview = gr.Code(
                     language="yaml", label="설정 YAML 미리보기", lines=20
                 )
+
+                def _resolve_model(is_resume, use_pt, sel, yaml_path, ckpt, *rest):
+                    """Resolve the effective model value from UI state.
+                    - resume=True  → checkpoint path (ignores all other model fields)
+                    - use_pt=True  → pretrained model name from dropdown
+                    - use_pt=False → model yaml path for scratch training
+                    """
+                    if is_resume:
+                        model = ckpt
+                    elif use_pt:
+                        model = sel
+                    else:
+                        model = yaml_path
+                    return (model,) + rest
+
+                def _preview_yaml_resolved(
+                    is_resume, use_pt, sel, yaml_path, ckpt, *rest
+                ):
+                    """Resolve effective model value then delegate to preview_yaml."""
+                    model = ckpt if is_resume else (sel if use_pt else yaml_path)
+                    return preview_yaml(model, *rest)
+
+                def _start_training_resolved(
+                    is_resume, use_pt, sel, yaml_path, ckpt, *rest
+                ):
+                    """Resolve effective model value then delegate to start_training."""
+                    model = ckpt if is_resume else (sel if use_pt else yaml_path)
+                    yield from start_training(model, *rest)
+
                 preview_btn.click(
-                    fn=preview_yaml, inputs=all_inputs, outputs=yaml_preview
+                    fn=_preview_yaml_resolved,
+                    inputs=all_inputs_raw,
+                    outputs=yaml_preview,
                 )
 
             # ── Tab 2: 학습 터미널 ────────────────────────────────
@@ -844,8 +1112,8 @@ def build_ui() -> gr.Blocks:
                 )
 
             train_btn.click(
-                fn=start_training,
-                inputs=all_inputs,
+                fn=_start_training_resolved,
+                inputs=all_inputs_raw,
                 outputs=[log_output, train_btn, stop_btn],
             )
             stop_btn.click(fn=stop_training, outputs=log_output)
@@ -867,15 +1135,15 @@ def build_ui() -> gr.Blocks:
                             ),
                         )
                     with gr.Column(scale=1):
-                        iou_thresh_val = gr.Slider(
-                            0.1, 0.9, value=0.5, step=0.05, label="IoU Threshold"
-                        )
                         conf_thresh_val = gr.Slider(
                             0.05,
                             0.95,
                             value=0.25,
                             step=0.05,
                             label="Confidence Threshold",
+                        )
+                        iou_thresh_val = gr.Slider(
+                            0.1, 0.9, value=0.5, step=0.05, label="IoU Threshold"
                         )
                         val_btn = gr.Button("🔎 검증 실행", variant="primary")
 
@@ -886,8 +1154,8 @@ def build_ui() -> gr.Blocks:
                     inputs=[
                         val_model_path,
                         val_data_yaml,
-                        iou_thresh_val,
                         conf_thresh_val,
+                        iou_thresh_val,
                     ],
                     outputs=metrics_output,
                 )
@@ -906,6 +1174,13 @@ def build_ui() -> gr.Blocks:
                             placeholder="이미지 파일 / 이미지 폴더",
                             btn_label="📂 파일/폴더",
                             btn_fn=browse_file_or_folder,
+                        )
+                        # User-configurable save directory (default: runs/test)
+                        test_save_dir, _ = _path_row(
+                            label="결과 저장 경로",
+                            value="runs/test",
+                            placeholder="결과 이미지를 저장할 폴더 경로",
+                            btn_fn=lambda _: browse_folder("저장 폴더 선택"),
                         )
                     with gr.Column(scale=1):
                         test_conf = gr.Slider(
@@ -942,7 +1217,13 @@ def build_ui() -> gr.Blocks:
 
                 test_run_btn.click(
                     fn=run_test_inference,
-                    inputs=[test_model_path, test_conf, test_iou, test_input_path],
+                    inputs=[
+                        test_model_path,
+                        test_conf,
+                        test_iou,
+                        test_input_path,
+                        test_save_dir,  # user-specified save directory
+                    ],
                     outputs=[
                         test_status,
                         test_images_state,
