@@ -1,6 +1,12 @@
 import gradio as gr
 
-from constants import YOLO_MODELS, IMGSZ_OPTIONS, AUTO_AUG_OPTIONS, _PT_TYPES, _YAML_TYPES
+from constants import (
+    YOLO_MODELS,
+    IMGSZ_OPTIONS,
+    AUTO_AUG_OPTIONS,
+    _PT_TYPES,
+    _YAML_TYPES,
+)
 from dialog import browse_file, browse_folder, browse_file_or_folder
 from train import start_training, stop_training, preview_yaml
 from validate import run_validation

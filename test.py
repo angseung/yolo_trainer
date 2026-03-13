@@ -31,7 +31,7 @@ def _next_output_dir(base_dir: Path) -> Path:
             if n == stem:
                 existing.add(1)
             elif n.startswith(stem):
-                suffix = n[len(stem):]
+                suffix = n[len(stem) :]
                 if suffix.isdigit():
                     existing.add(int(suffix))
 
