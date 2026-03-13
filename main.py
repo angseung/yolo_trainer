@@ -809,7 +809,7 @@ def _path_row(
 # Gradio UI
 # ─────────────────────────────────────────────────────────────────
 def build_ui() -> gr.Blocks:
-    with gr.Blocks(title="YOLO Trainer", js=_JS_AUTOSCROLL, css=_CSS) as demo:
+    with gr.Blocks(title="YOLO Trainer") as demo:
         gr.Markdown("# 🔍 YOLO 학습 & 검증 & 테스트 UI")
 
         with gr.Tabs():
@@ -1075,33 +1075,25 @@ def build_ui() -> gr.Blocks:
                     language="yaml", label="설정 YAML 미리보기", lines=20
                 )
 
-                def _resolve_model(is_resume, use_pt, sel, yaml_path, ckpt, *rest):
-                    """Resolve the effective model value from UI state.
-                    - resume=True  → checkpoint path (ignores all other model fields)
-                    - use_pt=True  → pretrained model name from dropdown
-                    - use_pt=False → model yaml path for scratch training
-                    """
+                def _resolve_model(is_resume, use_pt, sel, yaml_path, ckpt):
+                    """Resolve the effective model path from UI state."""
                     if is_resume:
-                        model = ckpt
-                    elif use_pt:
-                        model = sel
-                    else:
-                        model = yaml_path
-                    return (model,) + rest
+                        return ckpt
+                    return sel if use_pt else yaml_path
 
                 def _preview_yaml_resolved(
                     is_resume, use_pt, sel, yaml_path, ckpt, *rest
                 ):
-                    """Resolve effective model value then delegate to preview_yaml."""
-                    model = ckpt if is_resume else (sel if use_pt else yaml_path)
-                    return preview_yaml(model, *rest)
+                    return preview_yaml(
+                        _resolve_model(is_resume, use_pt, sel, yaml_path, ckpt), *rest
+                    )
 
                 def _start_training_resolved(
                     is_resume, use_pt, sel, yaml_path, ckpt, *rest
                 ):
-                    """Resolve effective model value then delegate to start_training."""
-                    model = ckpt if is_resume else (sel if use_pt else yaml_path)
-                    yield from start_training(model, *rest)
+                    yield from start_training(
+                        _resolve_model(is_resume, use_pt, sel, yaml_path, ckpt), *rest
+                    )
 
                 preview_btn.click(
                     fn=_preview_yaml_resolved,
@@ -1137,6 +1129,7 @@ def build_ui() -> gr.Blocks:
                         )
                         val_data_yaml, _ = _path_row(
                             label="데이터 YAML 경로",
+                            value="./data/coco.yaml",
                             placeholder="./data/coco.yaml",
                             btn_fn=lambda _: browse_file(
                                 _YAML_TYPES, "데이터 YAML 선택"
@@ -1268,6 +1261,8 @@ if __name__ == "__main__":
         share=False,
         theme=gr.themes.Soft(),
         prevent_thread_lock=True,
+        js=_JS_AUTOSCROLL,
+        css=_CSS,
     )
 
     # Main thread loop: pump Qt events and dispatch dialog requests that
