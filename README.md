@@ -3,19 +3,61 @@
 Gradio + Ultralytics 기반의 YOLO 모델 학습, 검증, 추론 UI 도구입니다.
 파일 탐색기는 PyQt6 네이티브 다이얼로그를 사용합니다.
 
-## 설치
+## 설치 및 실행
+
+의존성은 [uv](https://docs.astral.sh/uv/)로 관리합니다.
+
+### uv 설치 (최초 1회)
 
 ```bash
-pip install gradio ultralytics opencv-python pyyaml PyQt6
+curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
-## 실행
+### 의존성 설치
 
 ```bash
-python main.py
+uv sync
+```
+
+> torch/torchvision은 CUDA 12.8 빌드(`cu128`)를 자동으로 설치합니다.
+> `pyproject.toml`의 `[tool.uv.sources]`에서 인덱스를 변경할 수 있습니다.
+
+### 실행
+
+```bash
+uv run python main.py
 ```
 
 브라우저에서 `http://localhost:7860` 으로 접속합니다.
+
+---
+
+## 의존성 관리
+
+| 파일 | 역할 |
+|------|------|
+| `pyproject.toml` | 직접 의존성 선언 (7개 패키지) |
+| `uv.lock` | 전체 의존성 잠금 파일 (git에 커밋) |
+
+### 직접 의존성
+
+| 패키지 | 용도 |
+|--------|------|
+| `gradio` | Web UI 프레임워크 |
+| `ultralytics` | YOLO 모델 학습/추론 |
+| `opencv-python` | 이미지 읽기/저장 |
+| `pyyaml` | 설정 파일 파싱 |
+| `PyQt6` | 네이티브 파일 탐색기 다이얼로그 |
+| `torch` | 딥러닝 프레임워크 (CUDA 12.8) |
+| `torchvision` | 이미지 변환 유틸리티 |
+
+### 패키지 추가/업데이트
+
+```bash
+uv add <package>          # 패키지 추가
+uv remove <package>       # 패키지 제거
+uv sync                   # lockfile 기준으로 환경 동기화
+```
 
 ---
 

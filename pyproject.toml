@@ -1,0 +1,23 @@
+[project]
+name = "yolo-gradio"
+version = "0.1.0"
+description = "YOLO 학습 & 검증 & 테스트 UI — Gradio + Ultralytics"
+requires-python = ">=3.12"
+dependencies = [
+    "gradio>=6.9.0",
+    "ultralytics>=8.4.21",
+    "opencv-python>=4.13.0",
+    "pyyaml>=6.0",
+    "PyQt6>=6.10.0",
+    "torch>=2.10.0",
+    "torchvision>=0.25.0",
+]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu128" }]
+torchvision = [{ index = "pytorch-cu128" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
