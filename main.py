@@ -2,7 +2,7 @@
 YOLO 학습 & 검증 & 테스트 UI  —  Gradio + Ultralytics (COCO2017)
 
 의존성:
-    pip install gradio ultralytics opencv-python-headless pyyaml
+    pip install gradio ultralytics opencv-python pyyaml PyQt6
 """
 
 import os
@@ -11,15 +11,23 @@ import subprocess
 import sys
 import tempfile
 import threading
-import tkinter as tk
-import tkinter.font as tkfont
+import time
 from pathlib import Path
-from tkinter import filedialog
-from typing import Generator, Optional
+from typing import Callable, Generator, Optional
 
 import cv2
 import gradio as gr
 import yaml
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+)
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -150,125 +158,116 @@ _JS_TOGGLE_RESUME = """
 
 
 # ─────────────────────────────────────────────────────────────────
-# tkinter 파일/폴더 탐색기 헬퍼
+# PyQt6 메인 스레드 디스패처
 # ─────────────────────────────────────────────────────────────────
-def _tk_root() -> tk.Tk:
-    root = tk.Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
-    # Apply Korean-compatible font; fall back gracefully if unavailable
-    _apply_korean_font(root)
-    return root
+# QApplication and all QWidget subclasses must live in the main thread.
+# Gradio fires event handlers in worker threads, so we use a request/response
+# queue: the worker thread enqueues a callable, the main thread executes it
+# and puts the return value back into a per-call result queue.
+_dialog_q: queue.Queue = queue.Queue()
 
 
-def _apply_korean_font(root: tk.Tk) -> None:
+def _run_in_main_thread(fn: Callable):
+    """Block the calling (worker) thread until fn() completes in main thread."""
+    result_q: queue.Queue = queue.Queue()
+    _dialog_q.put((fn, result_q))
+    return result_q.get()
+
+
+def _build_qt_filter(filetypes: list[tuple[str, str]]) -> str:
+    """Convert tkinter-style filetypes list to a Qt filter string.
+
+    Example:
+        [("PyTorch 모델", "*.pt"), ("All files", "*.*")]
+        → "PyTorch 모델 (*.pt);;All files (*.*)"
     """
-    Patch all Tk named fonts to use a Korean-compatible family.
-    Modifying nametofont objects propagates to all existing and future widgets,
-    which is more reliable than option_add() for filedialog internals.
-    """
-    candidates = [
-        "NanumGothic",  # Ubuntu: fonts-nanum
-        "NanumBarunGothic",
-        "Noto Sans CJK KR",  # Ubuntu: fonts-noto-cjk
-        "Noto Sans KR",
-        "Malgun Gothic",  # Windows
-        "Apple SD Gothic Neo",  # macOS
-        "Dotum",
-        "Gulim",
-        "DejaVu Sans",  # final fallback (no Korean but no tofu boxes)
-    ]
-    available = set(tkfont.families(root))
-    chosen = next((f for f in candidates if f in available), None)
-    if not chosen:
-        return
-
-    # Patch every Tk named font that filedialog / dialogs use
-    named_fonts = (
-        "TkDefaultFont",
-        "TkTextFont",
-        "TkFixedFont",
-        "TkMenuFont",
-        "TkHeadingFont",
-        "TkCaptionFont",
-        "TkSmallCaptionFont",
-        "TkIconFont",
-        "TkTooltipFont",
-    )
-    for font_name in named_fonts:
-        try:
-            tkfont.nametofont(font_name).configure(family=chosen, size=10)
-        except tk.TclError:
-            pass  # Font name not available on this platform
+    return ";;".join(f"{name} ({pattern})" for name, pattern in filetypes)
 
 
+# ─────────────────────────────────────────────────────────────────
+# PyQt6 파일/폴더 탐색기 헬퍼
+# ─────────────────────────────────────────────────────────────────
 def browse_file(filetypes: list, title: str = "파일 선택") -> str:
-    root = _tk_root()
-    path = filedialog.askopenfilename(
-        parent=root,
-        title=title,
-        initialdir=os.path.expanduser("~"),
-        filetypes=filetypes,
-    )
-    root.destroy()
-    return path or ""
+    def _dialog() -> str:
+        qt_filter = _build_qt_filter(filetypes)
+        path, _ = QFileDialog.getOpenFileName(
+            None,
+            title,
+            os.path.expanduser("~"),
+            qt_filter,
+        )
+        return path or ""
+
+    return _run_in_main_thread(_dialog)
 
 
 def browse_folder(title: str = "폴더 선택") -> str:
-    root = _tk_root()
-    path = filedialog.askdirectory(
-        parent=root,
-        title=title,
-        initialdir=os.path.expanduser("~"),
-    )
-    root.destroy()
-    return path or ""
+    def _dialog() -> str:
+        path = QFileDialog.getExistingDirectory(
+            None,
+            title,
+            os.path.expanduser("~"),
+        )
+        return path or ""
+
+    return _run_in_main_thread(_dialog)
 
 
 def browse_file_or_folder(current: str = "") -> str:
     """이미지/이미지 폴더 입력용 — 파일 또는 폴더 중 선택"""
-    root = _tk_root()
-    choice: dict = {"v": None}
 
-    win = tk.Toplevel(root)
-    win.title("입력 유형 선택")
-    win.attributes("-topmost", True)
-    win.resizable(False, False)
-    win.grab_set()
-    tk.Label(win, text="입력 유형을 선택하세요", padx=20, pady=10).pack()
-    frm = tk.Frame(win)
-    frm.pack(pady=(0, 12))
+    def _dialog() -> str:
+        # Show a minimal dialog to let the user choose input type
+        dialog = QDialog()
+        dialog.setWindowTitle("입력 유형 선택")
+        dialog.setWindowFlags(dialog.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+        dialog.setFixedSize(280, 100)
 
-    def _f():
-        choice["v"] = "file"
-        win.destroy()
+        layout = QVBoxLayout()
+        layout.addWidget(QLabel("입력 유형을 선택하세요"))
 
-    def _d():
-        choice["v"] = "folder"
-        win.destroy()
+        btn_layout = QHBoxLayout()
+        file_btn = QPushButton("파일 선택")
+        folder_btn = QPushButton("폴더 선택")
+        btn_layout.addWidget(file_btn)
+        btn_layout.addWidget(folder_btn)
+        layout.addLayout(btn_layout)
+        dialog.setLayout(layout)
 
-    tk.Button(frm, text="파일 선택", width=14, command=_f).pack(side="left", padx=8)
-    tk.Button(frm, text="폴더 선택", width=14, command=_d).pack(side="left", padx=8)
-    root.wait_window(win)
+        choice: dict = {"v": None}
 
-    if choice["v"] == "file":
-        path = filedialog.askopenfilename(
-            parent=root,
-            title="파일 선택",
-            initialdir=os.path.expanduser("~"),
-            filetypes=_IMG_TYPES,
-        )
-    elif choice["v"] == "folder":
-        path = filedialog.askdirectory(
-            parent=root,
-            title="폴더 선택",
-            initialdir=os.path.expanduser("~"),
-        )
-    else:
-        path = ""
+        def _pick_file():
+            choice["v"] = "file"
+            dialog.accept()
 
-    root.destroy()
-    return path or current
+        def _pick_folder():
+            choice["v"] = "folder"
+            dialog.accept()
+
+        file_btn.clicked.connect(_pick_file)
+        folder_btn.clicked.connect(_pick_folder)
+        dialog.exec()
+
+        if choice["v"] == "file":
+            qt_filter = _build_qt_filter(_IMG_TYPES)
+            path, _ = QFileDialog.getOpenFileName(
+                None,
+                "파일 선택",
+                os.path.expanduser("~"),
+                qt_filter,
+            )
+        elif choice["v"] == "folder":
+            path = QFileDialog.getExistingDirectory(
+                None,
+                "폴더 선택",
+                os.path.expanduser("~"),
+            )
+        else:
+            path = ""
+
+        return path or current
+
+    return _run_in_main_thread(_dialog)
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -1259,5 +1258,25 @@ def build_ui() -> gr.Blocks:
 
 # ─────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    app = build_ui()
-    app.launch(server_port=7860, share=False, theme=gr.themes.Soft())
+    # QApplication must be created in the main thread before any QWidget.
+    qt_app = QApplication(sys.argv)
+
+    gradio_app = build_ui()
+    # block=False returns immediately so the main thread can run the Qt loop.
+    gradio_app.launch(
+        server_port=7860,
+        share=False,
+        theme=gr.themes.Soft(),
+        prevent_thread_lock=True,
+    )
+
+    # Main thread loop: pump Qt events and dispatch dialog requests that
+    # arrive from Gradio worker threads via _dialog_q.
+    while True:
+        qt_app.processEvents()
+        try:
+            fn, result_q = _dialog_q.get_nowait()
+            result_q.put(fn())
+        except queue.Empty:
+            pass
+        time.sleep(0.05)
