@@ -8,6 +8,7 @@ from constants import (
     _YAML_TYPES,
 )
 from dialog import browse_file, browse_folder, browse_file_or_folder
+from oversample import analyze_oversample, run_oversample
 from train import start_training, stop_training, preview_yaml
 from validate import run_validation
 from test import run_test_inference, navigate_image
@@ -20,6 +21,120 @@ def build_ui() -> gr.Blocks:
         gr.Markdown("# 🔍 YOLO 학습 & 검증 & 테스트 UI")
 
         with gr.Tabs():
+
+            # ── Tab 0: 데이터셋 재구성 ─────────────────────────────────
+            with gr.Tab("📊 데이터셋 재구성"):
+                import tempfile
+                from pathlib import Path as _Path
+
+                gr.Markdown(
+                    "데이터셋의 클래스 불균형을 분석하고, "
+                    "복원 추출 기반 역빈도 가중치로 새 학습 데이터셋을 구성합니다."
+                )
+
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        os_yaml, _ = _path_row(
+                            label="데이터 YAML 경로",
+                            placeholder="data/coco.yaml",
+                            btn_fn=lambda _: browse_file(
+                                _YAML_TYPES, "데이터 YAML 선택"
+                            ),
+                        )
+                        os_seed = gr.Number(value=42, label="Random Seed", precision=0)
+                        os_weight_mode = gr.Radio(
+                            choices=["자동 (IQR)", "수동"],
+                            value="자동 (IQR)",
+                            label="Max Weight 모드",
+                        )
+                        os_max_weight = gr.Number(
+                            value=10,
+                            label="Max Weight",
+                            precision=1,
+                            info="클래스당 최대 오버 샘플 배율 상한",
+                            visible=False,
+                        )
+                        os_weight_mode.change(
+                            fn=lambda mode: gr.update(visible=mode == "수동"),
+                            inputs=os_weight_mode,
+                            outputs=os_max_weight,
+                        )
+                        with gr.Row():
+                            os_analyze_btn = gr.Button(
+                                "🔍 샘플 수 분석", variant="secondary"
+                            )
+                            os_apply_btn = gr.Button(
+                                "✅ 적용", variant="primary", interactive=False
+                            )
+                        os_log = gr.Textbox(
+                            label="분석 로그", interactive=False, lines=16
+                        )
+
+                with gr.Row():
+                    os_table = gr.Dataframe(
+                        headers=["클래스", "원본 수", "재구성 후", "변화량"],
+                        datatype=["str", "number", "number", "number"],
+                        interactive=False,
+                        label="클래스별 객체 수 변화",
+                        scale=1,
+                    )
+                    os_plot = gr.Image(
+                        label="클래스 분포",
+                        type="filepath",
+                        scale=2,
+                    )
+
+                _os_plot_path = str(
+                    _Path(tempfile.gettempdir()) / "oversample_dist.png"
+                )
+
+                def _resolve_max_weight(mode, value):
+                    return None if mode == "자동 (IQR)" else float(value)
+
+                def _os_analyze(yaml_path, seed, weight_mode, max_weight):
+                    if not yaml_path:
+                        return (
+                            [],
+                            None,
+                            "❌ 데이터 YAML 경로를 입력하세요.",
+                            gr.update(interactive=False),
+                        )
+                    rows, report = analyze_oversample(
+                        yaml_path,
+                        seed=int(seed),
+                        plot_path=_os_plot_path,
+                        max_weight=_resolve_max_weight(weight_mode, max_weight),
+                    )
+                    return (
+                        rows,
+                        _os_plot_path,
+                        report,
+                        gr.update(interactive=True),
+                    )
+
+                def _os_apply(yaml_path, seed, weight_mode, max_weight):
+                    if not yaml_path:
+                        return "❌ 데이터 YAML 경로를 입력하세요."
+                    out_dir = str(_Path(yaml_path).parent / "oversampled")
+                    new_yaml, report = run_oversample(
+                        yaml_path,
+                        out_dir,
+                        seed=int(seed),
+                        plot_path=_os_plot_path,
+                        max_weight=_resolve_max_weight(weight_mode, max_weight),
+                    )
+                    return report
+
+                os_analyze_btn.click(
+                    fn=_os_analyze,
+                    inputs=[os_yaml, os_seed, os_weight_mode, os_max_weight],
+                    outputs=[os_table, os_plot, os_log, os_apply_btn],
+                )
+                os_apply_btn.click(
+                    fn=_os_apply,
+                    inputs=[os_yaml, os_seed, os_weight_mode, os_max_weight],
+                    outputs=[os_log],
+                )
 
             # ── Tab 1: 학습 설정 ──────────────────────────────────
             with gr.Tab("🔧 학습 설정"):
