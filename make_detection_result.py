@@ -114,7 +114,7 @@ def make_detection_result(
             for result in results:
                 # Save annotated image
                 annotated = result.plot()  # BGR numpy array
-                cv2.imwrite(str(jpg_path), annotated)
+                cv2.imwrite(str(jpg_path), frame_bgr)
 
                 # Save label file
                 _save_labels(result, txt_path)
@@ -144,7 +144,9 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--model", required=True, help="Path to YOLO .pt weights file")
     parser.add_argument("--video", required=True, help="Path to input video file")
-    parser.add_argument("--output", required=True, help="Output directory for frame/label pairs")
+    parser.add_argument(
+        "--output", required=True, help="Output directory for frame/label pairs"
+    )
     parser.add_argument(
         "--conf", type=float, default=0.25, help="Confidence threshold (default: 0.25)"
     )
@@ -152,7 +154,9 @@ def _parse_args() -> argparse.Namespace:
         "--iou", type=float, default=0.45, help="IoU threshold for NMS (default: 0.45)"
     )
     parser.add_argument(
-        "--show", action="store_true", help="Display annotated frames in a GUI window (press q to quit)"
+        "--show",
+        action="store_true",
+        help="Display annotated frames in a GUI window (press q to quit)",
     )
     return parser.parse_args()
 
