@@ -2,3 +2,7 @@
 runs/
 venv/
 __pycache__/
+out/
+*.png
+*.jpg
+uv.lock
