@@ -19,18 +19,19 @@ import sys
 import yaml
 from ultralytics import YOLO
 
-with open(sys.argv[1], encoding="utf-8") as f:
-    cfg = yaml.safe_load(f)
+if __name__ == "__main__":
+    with open(sys.argv[1], encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
 
-model = YOLO(cfg.pop("model"))
-try:
-    model.train(**cfg)
-except AssertionError as e:
-    # Raised by Ultralytics when resume=True but the checkpoint has already
-    # finished training (start_epoch >= epochs).
-    print(f"\\n❌ Resume 오류: {e}", flush=True)
-    sys.exit(1)
-print("__TRAINING_DONE__")
+    model = YOLO(cfg.pop("model"))
+    try:
+        model.train(**cfg)
+    except AssertionError as e:
+        # Raised by Ultralytics when resume=True but the checkpoint has already
+        # finished training (start_epoch >= epochs).
+        print(f"\\n❌ Resume 오류: {e}", flush=True)
+        sys.exit(1)
+    print("__TRAINING_DONE__")
 """
 
 
