@@ -20,6 +20,7 @@ import argparse
 from pathlib import Path
 
 import cv2
+from ultralytics import YOLO
 
 
 def _save_labels(result, txt_path: Path) -> None:
@@ -63,7 +64,6 @@ def make_detection_result(
         show:        If True, display annotated frames in a GUI window.
                      Press 'q' to quit early.
     """
-    from ultralytics import YOLO
 
     model_p = Path(model_path)
     if not model_p.exists():

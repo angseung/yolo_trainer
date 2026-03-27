@@ -2,6 +2,7 @@ from pathlib import Path
 
 import cv2
 import gradio as gr
+from ultralytics import YOLO
 
 from constants import _IMG_EXTS
 
@@ -51,7 +52,6 @@ def run_test_inference(
     input_path,
     save_dir,
 ):
-    from ultralytics import YOLO
 
     _FAIL = ("", [], 0, None, gr.update(visible=False), "", gr.update(interactive=True))
 
